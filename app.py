@@ -1,8 +1,9 @@
+from datetime import time
+
 import streamlit as st
 import pandas as pd
 from sqlalchemy import create_engine
 import plotly.express as px
-import plotly.graph_objects as go
 
 
 # =========================
@@ -72,6 +73,7 @@ def load_flight_data():
 
     df = pd.read_sql(query, engine)
     df["timestamp"] = pd.to_datetime(df["timestamp"])
+    df["callsign"] = df["callsign"].fillna("").str.strip()
 
     return df
 
@@ -97,8 +99,7 @@ def load_airports():
             AND icao IS NOT NULL
     """
 
-    df = pd.read_sql(query, engine)
-    return df
+    return pd.read_sql(query, engine)
 
 
 with st.spinner("Loading data from database..."):
@@ -116,31 +117,25 @@ if df.empty:
 
 
 # =========================
-# Region filtering
+# Regions
 # =========================
 
 REGIONS = {
-    "Europe": {
-        "lat": (35, 72),
-        "lon": (-25, 45)
-    },
-    "North America": {
-        "lat": (15, 75),
-        "lon": (-170, -50)
-    },
-    "South America": {
-        "lat": (-60, 15),
-        "lon": (-90, -30)
-    },
-    "Asia": {
-        "lat": (-10, 80),
-        "lon": (45, 150)
-    },
-    "World": {
-        "lat": (-90, 90),
-        "lon": (-180, 180)
-    }
+    "Europe": {"lat": (35, 72), "lon": (-25, 45)},
+    "North America": {"lat": (15, 75), "lon": (-170, -50)},
+    "South America": {"lat": (-60, 15), "lon": (-90, -30)},
+    "Asia": {"lat": (-10, 80), "lon": (45, 150)},
+    "World": {"lat": (-90, 90), "lon": (-180, 180)},
 }
+
+
+# =========================
+# Reset filters
+# =========================
+
+if st.sidebar.button("Reset filters"):
+    st.session_state.clear()
+    st.rerun()
 
 
 # =========================
@@ -149,116 +144,171 @@ REGIONS = {
 
 st.sidebar.header("Filters")
 
-region = st.sidebar.selectbox(
-    "Region",
-    options=list(REGIONS.keys()),
-    index=0
-)
+with st.sidebar.form("filters_form"):
+    region = st.selectbox(
+        "Region",
+        options=list(REGIONS.keys()),
+        index=0
+    )
 
-lat_min, lat_max = REGIONS[region]["lat"]
-lon_min, lon_max = REGIONS[region]["lon"]
+    lat_min, lat_max = REGIONS[region]["lat"]
+    lon_min, lon_max = REGIONS[region]["lon"]
 
-region_df = df[
-    (df["latitude"].between(lat_min, lat_max)) &
-    (df["longitude"].between(lon_min, lon_max))
-].copy()
+    region_df = df[
+        (df["latitude"].between(lat_min, lat_max)) &
+        (df["longitude"].between(lon_min, lon_max))
+    ].copy()
 
-region_airports = airports_df[
-    (airports_df["latitude"].between(lat_min, lat_max)) &
-    (airports_df["longitude"].between(lon_min, lon_max))
-].copy()
+    if region_df.empty:
+        st.warning("No flight data available for the selected region.")
+        st.form_submit_button("Apply filters", disabled=True)
+        st.stop()
 
-if region_df.empty:
-    st.warning("No aircraft data available for the selected region.")
-    st.stop()
+    region_airports = airports_df[
+        (airports_df["latitude"].between(lat_min, lat_max)) &
+        (airports_df["longitude"].between(lon_min, lon_max))
+    ].copy()
 
+    min_date = region_df["timestamp"].min().date()
+    max_date = region_df["timestamp"].max().date()
 
-min_date = region_df["timestamp"].min().date()
-max_date = region_df["timestamp"].max().date()
+    date_range = st.date_input(
+        "Date range",
+        value=(min_date, max_date),
+        min_value=min_date,
+        max_value=max_date
+    )
 
-date_range = st.sidebar.date_input(
-    "Date range",
-    value=(min_date, max_date),
-    min_value=min_date,
-    max_value=max_date
-)
+    time_range = st.slider(
+        "Time of day",
+        min_value=time(0, 0),
+        max_value=time(23, 59),
+        value=(time(0, 0), time(23, 59)),
+        format="HH:mm"
+    )
 
-if isinstance(date_range, tuple) and len(date_range) == 2:
-    start_date, end_date = date_range
-else:
-    start_date, end_date = min_date, max_date
+    countries = sorted(region_df["origin_country"].dropna().unique())
 
+    selected_countries = st.multiselect(
+        "Aircraft country of origin",
+        options=countries
+    )
 
-countries = sorted(region_df["origin_country"].dropna().unique())
-selected_countries = st.sidebar.multiselect(
-    "Country of origin",
-    options=countries
-)
+    on_ground_filter = st.selectbox(
+        "Flight status",
+        options=["All", "Airborne", "On ground"]
+    )
 
-icao_options = sorted(region_df["icao24"].dropna().unique())
-selected_icao = st.sidebar.multiselect(
-    "Aircraft ICAO24",
-    options=icao_options
-)
+    altitude_range = st.slider(
+        "Altitude range [m]",
+        min_value=0,
+        max_value=15000,
+        value=(0, 15000),
+        step=500
+    )
 
-on_ground_filter = st.sidebar.selectbox(
-    "Flight status",
-    options=["All", "Airborne", "On ground"]
-)
+    velocity_range = st.slider(
+        "Velocity range [m/s]",
+        min_value=0,
+        max_value=350,
+        value=(0, 350),
+        step=10
+    )
 
-altitude_range = st.sidebar.slider(
-    "Altitude range [m]",
-    min_value=0,
-    max_value=15000,
-    value=(0, 15000),
-    step=500
-)
+    # Pre-filter to limit aircraft list
+    pre_filtered_df = region_df.copy()
 
-velocity_range = st.sidebar.slider(
-    "Velocity range [m/s]",
-    min_value=0,
-    max_value=350,
-    value=(0, 350),
-    step=10
-)
+    if isinstance(date_range, tuple) and len(date_range) == 2:
+        start_date, end_date = date_range
+    else:
+        start_date, end_date = min_date, max_date
 
-show_airports = st.sidebar.checkbox(
-    "Show airports on map",
-    value=True
-)
+    pre_filtered_df = pre_filtered_df[
+        (pre_filtered_df["timestamp"].dt.date >= start_date) &
+        (pre_filtered_df["timestamp"].dt.date <= end_date) &
+        (pre_filtered_df["timestamp"].dt.time >= time_range[0]) &
+        (pre_filtered_df["timestamp"].dt.time <= time_range[1])
+    ]
+
+    if selected_countries:
+        pre_filtered_df = pre_filtered_df[
+            pre_filtered_df["origin_country"].isin(selected_countries)
+        ]
+
+    if on_ground_filter == "Airborne":
+        pre_filtered_df = pre_filtered_df[pre_filtered_df["on_ground"] == 0]
+    elif on_ground_filter == "On ground":
+        pre_filtered_df = pre_filtered_df[pre_filtered_df["on_ground"] == 1]
+
+    pre_filtered_df = pre_filtered_df[
+        (pre_filtered_df["altitude"].between(*altitude_range)) &
+        (pre_filtered_df["velocity"].between(*velocity_range))
+    ]
+
+    aircraft_labels_df = (
+        pre_filtered_df[["icao24", "callsign"]]
+        .drop_duplicates()
+        .sort_values("icao24")
+    )
+
+    aircraft_options = {
+        f"{row.icao24} | {row.callsign}" if row.callsign else row.icao24: row.icao24
+        for row in aircraft_labels_df.itertuples()
+    }
+
+    selected_aircraft_labels = st.multiselect(
+        "Aircraft ICAO24 / callsign",
+        options=list(aircraft_options.keys())
+    )
+
+    airport_countries = sorted(region_airports["country"].dropna().unique())
+
+    selected_airport_countries = st.multiselect(
+        "Airport country",
+        options=airport_countries
+    )
+
+    airport_types = sorted(region_airports["airport_type"].dropna().unique())
+
+    selected_airport_types = st.multiselect(
+        "Airport type",
+        options=airport_types,
+        default=[t for t in ["large_airport", "medium_airport"] if t in airport_types]
+    )
+
+    show_airports = st.checkbox(
+        "Show airports on map",
+        value=True
+    )
+
+    apply_filters = st.form_submit_button("Apply filters")
 
 
 # =========================
 # Apply filters
 # =========================
 
-filtered_df = region_df.copy()
+filtered_df = pre_filtered_df.copy()
 
-filtered_df = filtered_df[
-    (filtered_df["timestamp"].dt.date >= start_date) &
-    (filtered_df["timestamp"].dt.date <= end_date)
+selected_icao = [
+    aircraft_options[label]
+    for label in selected_aircraft_labels
 ]
-
-if selected_countries:
-    filtered_df = filtered_df[
-        filtered_df["origin_country"].isin(selected_countries)
-    ]
 
 if selected_icao:
-    filtered_df = filtered_df[
-        filtered_df["icao24"].isin(selected_icao)
+    filtered_df = filtered_df[filtered_df["icao24"].isin(selected_icao)]
+
+filtered_airports = region_airports.copy()
+
+if selected_airport_countries:
+    filtered_airports = filtered_airports[
+        filtered_airports["country"].isin(selected_airport_countries)
     ]
 
-if on_ground_filter == "Airborne":
-    filtered_df = filtered_df[filtered_df["on_ground"] == 0]
-elif on_ground_filter == "On ground":
-    filtered_df = filtered_df[filtered_df["on_ground"] == 1]
-
-filtered_df = filtered_df[
-    (filtered_df["altitude"].between(*altitude_range)) &
-    (filtered_df["velocity"].between(*velocity_range))
-]
-
+if selected_airport_types:
+    filtered_airports = filtered_airports[
+        filtered_airports["airport_type"].isin(selected_airport_types)
+    ]
 
 if filtered_df.empty:
     st.warning("No records match the selected filters.")
@@ -273,7 +323,7 @@ m1, m2, m3, m4, m5 = st.columns(5)
 
 m1.metric("Records", f"{len(filtered_df):,}")
 m2.metric("Aircraft", filtered_df["icao24"].nunique())
-m3.metric("Countries", filtered_df["origin_country"].nunique())
+m3.metric("Aircraft countries", filtered_df["origin_country"].nunique())
 m4.metric("Avg altitude", f"{filtered_df['altitude'].mean():.0f} m")
 m5.metric("Avg velocity", f"{filtered_df['velocity'].mean():.1f} m/s")
 
@@ -284,16 +334,17 @@ st.divider()
 # Tabs
 # =========================
 
-tab_map, tab_quant, tab_time, tab_data = st.tabs([
+tab_map, tab_quant, tab_time, tab_airports, tab_data = st.tabs([
     "Map",
     "Quantitative analysis",
     "Time series",
+    "Airports",
     "Raw data"
 ])
 
 
 # =========================
-# MAP
+# Map
 # =========================
 
 with tab_map:
@@ -310,27 +361,29 @@ with tab_map:
         latest_positions,
         lat="latitude",
         lon="longitude",
-        hover_name="icao24",
+        hover_name="callsign",
         hover_data={
-            "callsign": True,
+            "icao24": True,
             "origin_country": True,
             "altitude": ":.0f",
             "velocity": ":.1f",
             "heading": ":.1f",
+            "timestamp": True,
             "latitude": False,
-            "longitude": False
+            "longitude": False,
         },
         zoom=3,
         height=650
     )
 
     fig_map.update_traces(
-        marker=dict(size=8),
-        name="Aircraft"
+        marker=dict(size=8, color="#1f77b4"),
+        name="Aircraft",
+        showlegend=True
     )
 
-    if show_airports and not region_airports.empty:
-        airport_sample = region_airports.copy()
+    if show_airports and not filtered_airports.empty:
+        airport_sample = filtered_airports.copy()
 
         if len(airport_sample) > 800:
             airport_sample = airport_sample.sample(800, random_state=42)
@@ -347,12 +400,12 @@ with tab_map:
                 "airport_type": True,
                 "elevation_ft": True,
                 "latitude": False,
-                "longitude": False
+                "longitude": False,
             }
         )
 
         fig_airports.update_traces(
-            marker=dict(size=6, opacity=0.55),
+            marker=dict(size=7, opacity=0.75, color="#B388FF"),
             name="Airports",
             showlegend=True
         )
@@ -368,8 +421,8 @@ with tab_map:
             lat="latitude",
             lon="longitude",
             color="icao24",
-            hover_name="icao24",
-            hover_data=["timestamp", "altitude", "velocity"],
+            hover_name="callsign",
+            hover_data=["icao24", "timestamp", "altitude", "velocity"],
             height=650
         )
 
@@ -396,14 +449,21 @@ with tab_map:
         config={"scrollZoom": True}
     )
 
-    st.caption(
-        "The map shows the latest known position of each aircraft. "
-        "If up to 5 aircraft are selected, historical tracks are also displayed."
-    )
+    with st.expander("Aircraft visible on map"):
+        aircraft_info = (
+            latest_positions[["icao24", "callsign", "origin_country", "altitude", "velocity"]]
+            .sort_values("icao24")
+        )
+
+        st.dataframe(
+            aircraft_info,
+            use_container_width=True,
+            height=250
+        )
 
 
 # =========================
-# QUANTITATIVE ANALYSIS
+# Quantitative analysis
 # =========================
 
 with tab_quant:
@@ -427,7 +487,7 @@ with tab_quant:
             x="Records",
             y="Country",
             orientation="h",
-            title="Top 10 countries by number of records"
+            title="Top 10 aircraft countries by number of records"
         )
 
         fig_country.update_layout(
@@ -486,7 +546,7 @@ with tab_quant:
 
 
 # =========================
-# TIME SERIES
+# Time series
 # =========================
 
 with tab_time:
@@ -533,7 +593,7 @@ with tab_time:
                 selected_ts,
                 x="timestamp",
                 y="velocity",
-                color="icao24",
+                color="callsign",
                 title="Velocity over time",
                 labels={"velocity": "Velocity [m/s]"}
             )
@@ -545,7 +605,7 @@ with tab_time:
                 selected_ts,
                 x="timestamp",
                 y="altitude",
-                color="icao24",
+                color="callsign",
                 title="Altitude over time",
                 labels={"altitude": "Altitude [m]"}
             )
@@ -553,15 +613,73 @@ with tab_time:
             st.plotly_chart(fig_altitude, use_container_width=True)
 
     else:
-        st.info("Select one or more aircraft in the sidebar to display detailed velocity and altitude time series.")
+        st.info("Select one or more aircraft to display detailed velocity and altitude time series.")
 
 
 # =========================
-# RAW DATA
+# Airports tab
+# =========================
+
+with tab_airports:
+    st.subheader("Airport information")
+
+    a1, a2, a3 = st.columns(3)
+
+    a1.metric("Airports in selected region", len(filtered_airports))
+    a2.metric("Airport countries", filtered_airports["country"].nunique())
+    a3.metric("Avg elevation", f"{filtered_airports['elevation_ft'].mean():.0f} ft")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        airport_country_counts = (
+            filtered_airports["country"]
+            .fillna("Unknown")
+            .value_counts()
+            .head(10)
+            .reset_index()
+        )
+
+        airport_country_counts.columns = ["Country", "Airports"]
+
+        fig_airport_countries = px.bar(
+            airport_country_counts,
+            x="Airports",
+            y="Country",
+            orientation="h",
+            title="Top 10 airport countries"
+        )
+
+        fig_airport_countries.update_layout(
+            yaxis=dict(autorange="reversed"),
+            height=420
+        )
+
+        st.plotly_chart(fig_airport_countries, use_container_width=True)
+
+    with col2:
+        fig_airport_types = px.histogram(
+            filtered_airports,
+            y="airport_type",
+            title="Airport types"
+        )
+
+        fig_airport_types.update_layout(height=420)
+        st.plotly_chart(fig_airport_types, use_container_width=True)
+
+    st.dataframe(
+        filtered_airports.sort_values(["country", "municipality", "name"]),
+        use_container_width=True,
+        height=400
+    )
+
+
+# =========================
+# Raw data
 # =========================
 
 with tab_data:
-    st.subheader("Filtered database records")
+    st.subheader("Filtered flight records")
 
     columns_to_show = [
         "icao24",
