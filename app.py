@@ -554,7 +554,7 @@ with tab_time:
 
     time_granularity = st.selectbox(
         "Time aggregation",
-        options=["1min", "5min", "15min", "1H"],
+        options=["2min", "5min", "15min", "1h"],
         index=2
     )
 
